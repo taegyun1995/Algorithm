@@ -1,0 +1,3 @@
+interface:
+  display_name: "백준 문제 준비"
+  short_description: "백준 문제 정보를 가져와 README와 Java 풀이 틀을 준비합니다"

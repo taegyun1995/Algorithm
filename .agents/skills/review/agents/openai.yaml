@@ -1,0 +1,3 @@
+interface:
+  display_name: "풀이 리뷰"
+  short_description: "백준 Java 풀이의 정답 가능성과 복잡도를 검토합니다"
