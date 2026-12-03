@@ -15,80 +15,157 @@ import os
 import re
 import html
 import subprocess
+from html.parser import HTMLParser
 from typing import Optional, List, Tuple
+from urllib.parse import urljoin, urlparse
 
 BASE_URL = "https://acmicpc.net"
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
 
 
 def fetch_page(problem_id: int) -> str:
-    result = subprocess.run(
-        ["curl", "-fsSL", "-A", USER_AGENT, f"{BASE_URL}/problem/{problem_id}"],
-        capture_output=True, text=True,
-    )
+    try:
+        result = subprocess.run(
+            ["curl", "-fsSL", "-A", USER_AGENT, f"{BASE_URL}/problem/{problem_id}"],
+            capture_output=True, text=True, timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Baekjoon page request timed out") from exc
     if result.returncode != 0:
         raise RuntimeError(f"curl failed: {result.stderr}")
     return result.stdout
 
 
 def download_image(url: str, save_path: str) -> bool:
-    result = subprocess.run(
-        ["curl", "-fsSL", "-A", USER_AGENT, "-o", save_path, url],
-        capture_output=True,
-    )
+    try:
+        result = subprocess.run(
+            ["curl", "-fsSL", "-A", USER_AGENT, "-o", save_path, url],
+            capture_output=True, timeout=20,
+        )
+    except subprocess.TimeoutExpired:
+        return False
     return result.returncode == 0 and os.path.exists(save_path)
 
 
-def extract_images(section_html: str, save_dir: Optional[str]) -> Tuple[str, List[str]]:
-    """img 태그를 찾아 이미지를 다운로드하고, 마크다운 참조로 치환한다.
-
-    Returns:
-        (치환된 HTML, 다운로드된 파일명 리스트)
-    """
+def extract_images(
+    section_html: str, save_dir: Optional[str], section_name: str
+) -> Tuple[str, List[str]]:
+    """Replace section images with unique local references or source URLs."""
+    image_pattern = re.compile(r'<img[^>]+src="([^"]+)"[^>]*/?\s*>')
+    matches = list(image_pattern.finditer(section_html))
     downloaded = []
-    img_tags = re.finditer(r'<img[^>]+src="([^"]+)"[^>]*/?\s*>', section_html)
+    pieces = []
+    cursor = 0
 
-    for i, match in enumerate(img_tags, 1):
-        src = match.group(1)
-        # 로고 등 무관한 이미지 제외
-        if "logo" in src or "facebook" in src or "startlink" in src:
+    for i, match in enumerate(matches, 1):
+        pieces.append(section_html[cursor:match.start()])
+        src = html.unescape(match.group(1).strip())
+        lower_src = src.lower()
+        if any(marker in lower_src for marker in ("logo", "facebook", "startlink")):
+            pieces.append(match.group(0))
+            cursor = match.end()
             continue
 
-        url = src if src.startswith("http") else BASE_URL + src
-        ext = os.path.splitext(src)[1] or ".png"
-        filename = f"img_{i}{ext}"
+        url = urljoin(f"{BASE_URL}/", src)
+        ext = os.path.splitext(urlparse(url).path)[1].lower()
+        if not re.fullmatch(r"\.[a-z0-9]{1,8}", ext):
+            ext = ".png"
 
+        image_ref = url
         if save_dir:
             os.makedirs(save_dir, exist_ok=True)
+            filename = f"img_{section_name}_{i}{ext}"
             filepath = os.path.join(save_dir, filename)
             if download_image(url, filepath):
+                image_ref = filename
                 downloaded.append(filename)
-                section_html = section_html.replace(
-                    match.group(0), f'![그림 {i}]({filename})'
-                )
+            else:
+                downloaded.append(url)
         else:
-            # 저장경로 없으면 URL만 마크다운으로 변환
-            section_html = section_html.replace(
-                match.group(0), f'![그림 {i}]({url})'
-            )
             downloaded.append(url)
 
-    return section_html, downloaded
+        pieces.append(f"![그림 {i}]({image_ref})")
+        cursor = match.end()
+
+    pieces.append(section_html[cursor:])
+    return "".join(pieces), downloaded
 
 
 def clean_html(text: str) -> str:
     """HTML 태그 제거 + 엔티티 디코딩."""
     text = re.sub(r"<sup\b[^>]*>(.*?)</sup>", r"^\1", text, flags=re.DOTALL)
+    text = re.sub(r"<sub\b[^>]*>(.*?)</sub>", r"_\1", text, flags=re.DOTALL)
     text = re.sub(r"<br\s*/?>", "\n", text)
-    text = re.sub(r"<p>", "\n", text)
+    text = re.sub(r"<p\b[^>]*>", "\n", text)
     text = re.sub(r"</p>", "", text)
     text = re.sub(r"<[^>]+>", "", text)
     text = html.unescape(text)
-    text = text.replace("\u00a0", " ")  # &nbsp;
+    text = text.replace("\u00a0", " ")
     lines = [line.rstrip() for line in text.splitlines()]
     text = "\n".join(lines).strip()
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text
+
+
+class ProblemSectionParser(HTMLParser):
+    """Extract problem sections while preserving nested markup for cleanup."""
+
+    SECTION_IDS = {"problem_description", "problem_input", "problem_output"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.sections = {}
+        self.current_id = None
+        self.div_depth = 0
+        self.parts = []
+
+    def _finish_section(self):
+        if self.current_id is not None:
+            self.sections[self.current_id] = "".join(self.parts)
+            self.current_id = None
+            self.div_depth = 0
+            self.parts = []
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = dict(attrs)
+        if self.current_id is None and tag == "div" and attr_map.get("id") in self.SECTION_IDS:
+            self.current_id = attr_map["id"]
+            self.div_depth = 1
+            return
+        if self.current_id is not None:
+            if tag == "div":
+                self.div_depth += 1
+            self.parts.append(self.get_starttag_text() or f"<{tag}>")
+
+    def handle_startendtag(self, tag, attrs):
+        if self.current_id is not None:
+            self.parts.append(self.get_starttag_text() or f"<{tag}/>")
+
+    def handle_endtag(self, tag):
+        if self.current_id is None:
+            return
+        if tag == "div":
+            self.div_depth -= 1
+            if self.div_depth <= 0:
+                self._finish_section()
+                return
+        self.parts.append(f"</{tag}>")
+
+    def handle_data(self, data):
+        if self.current_id is not None:
+            self.parts.append(data)
+
+    def handle_entityref(self, name):
+        if self.current_id is not None:
+            self.parts.append(f"&{name};")
+
+    def handle_charref(self, name):
+        if self.current_id is not None:
+            self.parts.append(f"&#{name};")
+
+    def close(self):
+        super().close()
+        self._finish_section()
 
 
 def parse(page_html: str, save_dir: Optional[str] = None) -> dict:
@@ -103,23 +180,21 @@ def parse(page_html: str, save_dir: Optional[str] = None) -> dict:
             data["time_limit"] = clean_html(tds[0])
             data["memory_limit"] = clean_html(tds[1])
 
-    # 섹션 파싱 (이미지 처리 포함)
     section_map = {
         "problem_description": "description",
         "problem_input": "input",
         "problem_output": "output",
     }
+    section_parser = ProblemSectionParser()
+    section_parser.feed(page_html)
+    section_parser.close()
     for html_id, key in section_map.items():
-        match = re.search(
-            rf'id="{html_id}"[^>]*>(.*?)</div>', page_html, re.DOTALL
-        )
-        if match:
-            raw = match.group(1)
-            raw, images = extract_images(raw, save_dir)
+        raw = section_parser.sections.get(html_id)
+        if raw is not None:
+            raw, images = extract_images(raw, save_dir, key)
             all_images.extend(images)
             data[key] = clean_html(raw)
 
-    # 예제
     examples = []
     for i in range(1, 20):
         inp = re.search(
